@@ -1,0 +1,54 @@
+# 默认配置文件
+
+# 标定板配置
+calibration_board:
+  type: "chessboard"  # chessboard, circles, charuco
+  pattern_size: [9, 6]  # 内部角点数 (columns, rows)
+  square_size: 25.0  # 格子大小 (mm)
+  
+  # ChArUco专用配置
+  charuco:
+    dictionary: "DICT_6X6_250"
+    marker_length: 18.0  # mm
+
+# 相机配置
+camera:
+  default_resolution: [1280, 720]
+  fps: 30
+
+# 标定参数
+calibration:
+  # 单目标定flags
+  mono_flags:
+    fix_aspect_ratio: true
+    zero_tangent_dist: false
+    fix_principal_point: false
+  
+  # 双目标定flags
+  stereo_flags:
+    fix_intrinsic: false
+    same_focal_length: true
+    zero_tangent_dist: false
+
+# 数据采集策略
+data_collection:
+  # 覆盖率阈值 (0-1)
+  min_x_coverage: 0.6
+  min_y_coverage: 0.6
+  min_size_coverage: 0.4
+  min_skew_coverage: 0.3
+  
+  # 最小采集帧数
+  min_frames: 15
+  
+  # 自动采集间隔 (秒)
+  auto_capture_interval: 1.0
+
+# 立体校正
+stereo_rectify:
+  alpha: 0  # 0=裁剪黑边, 1=保留全部
+
+# 输出配置
+output:
+  save_format: "yaml"  # yaml or json
+  save_images: true
