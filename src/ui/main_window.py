@@ -52,6 +52,8 @@ class MainWindow(QMainWindow):
         self._realsense_stereo_mode = False  # 是否使用RealSense双目模式
         self._usb_stereo = None  # StereoUSBCamera实例
         self._usb_stereo_mode = False  # 是否使用USB拼接双目模式
+        self._zmq_stereo = None  # ZMQStereoCamera实例
+        self._zmq_stereo_mode = False  # 是否使用ZMQ双目模式
         
         # 标定相关
         self._board_detector: Optional[BoardDetector] = None
@@ -196,6 +198,7 @@ class MainWindow(QMainWindow):
         self._control_panel.auto_capture_toggled.connect(self._on_auto_capture_toggled)
         self._control_panel.realsense_stereo_toggled.connect(self._on_realsense_stereo_toggled)
         self._control_panel.usb_stereo_toggled.connect(self._on_usb_stereo_toggled)
+        self._control_panel.zmq_stereo_toggled.connect(self._on_zmq_stereo_toggled)
     
     def _apply_dark_theme(self):
         """应用深色主题"""
@@ -295,20 +298,25 @@ class MainWindow(QMainWindow):
             self._stop_cameras()
             
             if camera_index >= 0:
+                # USB相机
                 self._left_camera = USBCamera(camera_index)
-            else:
+                self._start_cameras()
+            elif camera_index == -1:
                 # RealSense
                 try:
                     from cameras import RealSenseCamera
                     self._left_camera = RealSenseCamera()
+                    self._start_cameras()
                 except ImportError:
                     QMessageBox.warning(
                         self, "警告",
                         "RealSense SDK未安装，请安装pyrealsense2"
                     )
                     return
-            
-            self._start_cameras()
+            elif camera_index == -2:
+                # ZMQ相机 - 不立即启动，等待用户点击"连接"按钮
+                self._status_bar.showMessage("请设置ZMQ服务器地址和端口，然后点击连接")
+                return
         
         else:  # 右相机
             if self._right_view.is_running:
@@ -316,12 +324,15 @@ class MainWindow(QMainWindow):
             
             if camera_index >= 0:
                 self._right_camera = USBCamera(camera_index)
-            else:
+            elif camera_index == -1:
                 try:
                     from cameras import RealSenseCamera
                     self._right_camera = RealSenseCamera()
                 except ImportError:
                     return
+            elif camera_index == -2:
+                # ZMQ相机作为右相机不支持
+                return
             
             if self._mode == CalibrationMode.STEREO:
                 self._right_view.set_camera(self._right_camera)
@@ -380,6 +391,16 @@ class MainWindow(QMainWindow):
             self._usb_stereo.close()
             self._usb_stereo = None
         
+        # 停止ZMQ双目定时器
+        if hasattr(self, '_zmq_stereo_timer') and self._zmq_stereo_timer:
+            self._zmq_stereo_timer.stop()
+            self._zmq_stereo_timer = None
+        
+        # 关闭ZMQ双目相机
+        if self._zmq_stereo:
+            self._zmq_stereo.close()
+            self._zmq_stereo = None
+        
         self._status_bar.showMessage("相机预览已停止")
     
     def _refresh_cameras(self):
@@ -396,6 +417,8 @@ class MainWindow(QMainWindow):
             self._capture_realsense_stereo_frame()
         elif self._usb_stereo_mode:
             self._capture_usb_stereo_frame()
+        elif self._zmq_stereo_mode:
+            self._capture_zmq_stereo_frame()
         elif self._mode == CalibrationMode.MONO:
             self._capture_mono_frame()
         else:
@@ -739,6 +762,140 @@ class MainWindow(QMainWindow):
         else:
             self._status_bar.showMessage("采集失败")
     
+    def _on_zmq_stereo_toggled(self, is_stereo: bool, address: str, port: int):
+        """ZMQ双目模式切换处理"""
+        self._stop_cameras()
+        self._zmq_stereo_mode = is_stereo
+        
+        if is_stereo:
+            # 切换到ZMQ双目模式
+            self._mode = CalibrationMode.STEREO
+            self._right_view.show()
+            self._start_zmq_stereo(address, port)
+        else:
+            # 启动ZMQ单目模式
+            self._start_zmq_mono(address, port)
+    
+    def _start_zmq_stereo(self, address: str, port: int):
+        """启动ZMQ双目模式"""
+        try:
+            from cameras import ZMQStereoCamera
+            
+            self._zmq_stereo = ZMQStereoCamera(
+                server_address=address,
+                port=port
+            )
+            
+            if not self._zmq_stereo.open():
+                QMessageBox.warning(self, "警告", f"无法连接ZMQ服务器 {address}:{port}")
+                return
+            
+            self._status_bar.showMessage(f"ZMQ双目模式已连接: {address}:{port}")
+            
+            # 启动双目预览定时器
+            self._zmq_stereo_timer = QTimer(self)
+            self._zmq_stereo_timer.timeout.connect(self._update_zmq_stereo_preview)
+            self._zmq_stereo_timer.start(33)  # 约30fps
+            
+            # 更新数据采集器
+            resolution = self._zmq_stereo.get_resolution()
+            if resolution:
+                self._stereo_collector = StereoDataCollector(resolution)
+            
+            # 如果已启用自动采集，启动定时器
+            if self._control_panel.is_auto_capture_enabled():
+                self._auto_capture_timer.start(500)
+                self._status_bar.showMessage(f"ZMQ双目模式已连接 (自动采集已启用)")
+            
+        except ImportError:
+            QMessageBox.warning(self, "错误", "ZMQ库未安装，请安装pyzmq")
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"启动ZMQ双目失败: {e}")
+    
+    def _start_zmq_mono(self, address: str, port: int):
+        """启动ZMQ单目模式"""
+        try:
+            from cameras import ZMQMonoCamera
+            
+            self._left_camera = ZMQMonoCamera(
+                server_address=address,
+                port=port
+            )
+            
+            self._start_cameras()
+            self._status_bar.showMessage(f"ZMQ单目模式已连接: {address}:{port}")
+            
+        except ImportError:
+            QMessageBox.warning(self, "错误", "ZMQ库未安装，请安装pyzmq")
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"启动ZMQ单目失败: {e}")
+    
+    def _update_zmq_stereo_preview(self):
+        """更新ZMQ双目预览"""
+        if self._zmq_stereo is None:
+            return
+        
+        ret, left_frame, right_frame = self._zmq_stereo.read()
+        
+        if ret and left_frame is not None and right_frame is not None:
+            # 检测并绘制角点
+            left_display = self._process_frame(left_frame.copy())
+            right_display = self._process_frame(right_frame.copy())
+            
+            # 更新预览
+            self._left_view.display_image(left_display)
+            self._right_view.display_image(right_display)
+            
+            # 更新状态
+            self._left_view.set_status("ZMQ 左", False)
+            self._right_view.set_status("ZMQ 右", False)
+    
+    def _capture_zmq_stereo_frame(self):
+        """采集ZMQ双目帧"""
+        if self._zmq_stereo is None:
+            self._status_bar.showMessage("ZMQ双目未连接")
+            return
+        
+        ret, left_frame, right_frame = self._zmq_stereo.read()
+        
+        if not ret or left_frame is None or right_frame is None:
+            self._status_bar.showMessage("无法获取图像")
+            return
+        
+        left_result = self._board_detector.detect(left_frame)
+        right_result = self._board_detector.detect(right_frame)
+        
+        if not left_result.success or not right_result.success:
+            self._status_bar.showMessage("两个相机都需要检测到标定板")
+            return
+        
+        # 更新图像尺寸
+        h, w = left_frame.shape[:2]
+        if self._stereo_collector is None or self._stereo_collector.left_collector.image_size != (w, h):
+            self._stereo_collector = StereoDataCollector((w, h))
+        
+        # 获取物体坐标
+        left_obj = self._board_detector.get_object_points_for_result(left_result)
+        right_obj = self._board_detector.get_object_points_for_result(right_result)
+        
+        # 添加样本对
+        if self._stereo_collector.add_sample_pair(
+            left_result, right_result, left_obj, right_obj, time.time()
+        ):
+            left_coverage, right_coverage = self._stereo_collector.get_coverage()
+            coverage = left_coverage if left_coverage.overall < right_coverage.overall else right_coverage
+            self._progress_panel.update_coverage(
+                coverage, self._stereo_collector.sample_count
+            )
+            self._progress_panel.set_suggestion(
+                self._stereo_collector.get_suggestion()
+            )
+            self._status_bar.showMessage(
+                f"已采集 {self._stereo_collector.sample_count} 帧"
+            )
+        else:
+            self._status_bar.showMessage("采集失败")
+    
     def _auto_capture(self):
         """自动采集（定时器回调）"""
         if not self._control_panel.is_auto_capture_enabled():
@@ -751,6 +908,9 @@ class MainWindow(QMainWindow):
                 return
         elif self._usb_stereo_mode:
             if self._usb_stereo is None:
+                return
+        elif self._zmq_stereo_mode:
+            if self._zmq_stereo is None:
                 return
         elif self._mode == CalibrationMode.STEREO:
             if not self._left_view.is_running or not self._right_view.is_running:
@@ -778,6 +938,18 @@ class MainWindow(QMainWindow):
         if self._usb_stereo_mode:
             # USB拼接双目模式：检查两个相机
             ret, left_frame, right_frame = self._usb_stereo.read()
+            if not ret or left_frame is None or right_frame is None:
+                return
+            left_result = self._board_detector.detect(left_frame)
+            right_result = self._board_detector.detect(right_frame)
+            if left_result.success and right_result.success:
+                self._capture_frame()
+                self._last_capture_time = current_time
+            return
+        
+        if self._zmq_stereo_mode:
+            # ZMQ双目模式：检查两个相机
+            ret, left_frame, right_frame = self._zmq_stereo.read()
             if not ret or left_frame is None or right_frame is None:
                 return
             left_result = self._board_detector.detect(left_frame)

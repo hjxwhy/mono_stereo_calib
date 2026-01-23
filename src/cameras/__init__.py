@@ -16,3 +16,10 @@ try:
     __all__.extend(['RealSenseCamera', 'RealSenseStereoCamera'])
 except ImportError:
     pass
+
+# 尝试导入ZMQ相机
+try:
+    from .zmq_camera import ZMQStereoCamera, ZMQMonoCamera
+    __all__.extend(['ZMQStereoCamera', 'ZMQMonoCamera'])
+except ImportError:
+    pass

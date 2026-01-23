@@ -7,9 +7,10 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QComboBox, QSpinBox, QDoubleSpinBox,
     QGroupBox, QRadioButton, QButtonGroup, QFrame,
-    QCheckBox, QFileDialog, QMessageBox
+    QCheckBox, QFileDialog, QMessageBox, QLineEdit
 )
 from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QIntValidator
 from enum import Enum
 
 import sys
@@ -41,6 +42,7 @@ class ControlPanel(QWidget):
     auto_capture_toggled = pyqtSignal(bool)  # 自动采集状态变化
     realsense_stereo_toggled = pyqtSignal(bool)  # RealSense双目模式变化
     usb_stereo_toggled = pyqtSignal(bool, int)  # USB拼接双目模式 (enabled, device_index)
+    zmq_stereo_toggled = pyqtSignal(bool, str, int)  # ZMQ双目模式 (enabled, address, port)
     calibrate_requested = pyqtSignal()
     save_requested = pyqtSignal()
     verify_requested = pyqtSignal()
@@ -119,6 +121,7 @@ class ControlPanel(QWidget):
         self._left_camera_combo.addItem("USB相机 1", 1)
         self._left_camera_combo.addItem("USB相机 2", 2)
         self._left_camera_combo.addItem("RealSense", -1)
+        self._left_camera_combo.addItem("ZMQ网络相机", -2)
         self._left_camera_combo.setStyleSheet(self._get_combo_style())
         self._left_camera_combo.currentIndexChanged.connect(self._on_left_camera_changed)
         left_row.addWidget(self._left_camera_combo)
@@ -139,6 +142,84 @@ class ControlPanel(QWidget):
         self._realsense_stereo_check.toggled.connect(self._on_realsense_stereo_toggled)
         self._realsense_stereo_check.hide()  # 初始隐藏
         layout.addWidget(self._realsense_stereo_check)
+        
+        # ZMQ双目选项（初始隐藏，选择ZMQ时显示）
+        self._zmq_stereo_check = QCheckBox("ZMQ双目模式（左右图像拼接）")
+        self._zmq_stereo_check.setStyleSheet("color: #81c784; margin-left: 60px;")
+        self._zmq_stereo_check.setToolTip("通过ZMQ接收左右拼接的双目图像")
+        self._zmq_stereo_check.toggled.connect(self._on_zmq_stereo_toggled)
+        self._zmq_stereo_check.hide()
+        layout.addWidget(self._zmq_stereo_check)
+        
+        # ZMQ设置（初始隐藏）
+        self._zmq_settings_widget = QWidget()
+        zmq_layout = QVBoxLayout(self._zmq_settings_widget)
+        zmq_layout.setContentsMargins(60, 0, 0, 0)
+        zmq_layout.setSpacing(5)
+        
+        # 服务器地址
+        addr_row = QHBoxLayout()
+        addr_label = QLabel("地址:")
+        addr_label.setStyleSheet("color: #aaaaaa;")
+        addr_label.setFixedWidth(40)
+        addr_row.addWidget(addr_label)
+        self._zmq_address_edit = QLineEdit("127.0.0.1")
+        self._zmq_address_edit.setStyleSheet("""
+            QLineEdit {
+                background-color: #3c3c3c;
+                color: #ffffff;
+                border: 1px solid #555555;
+                border-radius: 3px;
+                padding: 3px 6px;
+            }
+        """)
+        self._zmq_address_edit.setPlaceholderText("服务器IP地址")
+        addr_row.addWidget(self._zmq_address_edit)
+        zmq_layout.addLayout(addr_row)
+        
+        # 端口
+        port_row = QHBoxLayout()
+        port_label = QLabel("端口:")
+        port_label.setStyleSheet("color: #aaaaaa;")
+        port_label.setFixedWidth(40)
+        port_row.addWidget(port_label)
+        self._zmq_port_edit = QLineEdit("5555")
+        self._zmq_port_edit.setValidator(QIntValidator(1, 65535))
+        self._zmq_port_edit.setStyleSheet("""
+            QLineEdit {
+                background-color: #3c3c3c;
+                color: #ffffff;
+                border: 1px solid #555555;
+                border-radius: 3px;
+                padding: 3px 6px;
+            }
+        """)
+        port_row.addWidget(self._zmq_port_edit)
+        zmq_layout.addLayout(port_row)
+        
+        # 连接按钮
+        self._zmq_connect_btn = QPushButton("连接")
+        self._zmq_connect_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #81c784;
+                color: #000000;
+                border: none;
+                border-radius: 4px;
+                padding: 5px 15px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #a5d6a7;
+            }
+            QPushButton:pressed {
+                background-color: #66bb6a;
+            }
+        """)
+        self._zmq_connect_btn.clicked.connect(self._on_zmq_connect_clicked)
+        zmq_layout.addWidget(self._zmq_connect_btn)
+        
+        self._zmq_settings_widget.hide()
+        layout.addWidget(self._zmq_settings_widget)
         
         # 右相机（双目模式）
         right_row = QHBoxLayout()
@@ -178,19 +259,26 @@ class ControlPanel(QWidget):
         # 只在双目模式下显示特殊选项
         is_stereo_mode = self._stereo_radio.isChecked()
         
-        # 根据相机类型显示/隐藏选项
+        # 隐藏所有特殊选项
+        self._usb_stereo_check.hide()
+        self._usb_stereo_check.setChecked(False)
+        self._realsense_stereo_check.hide()
+        self._realsense_stereo_check.setChecked(False)
+        self._zmq_stereo_check.hide()
+        self._zmq_stereo_check.setChecked(False)
+        self._zmq_settings_widget.hide()
+        
+        # 根据相机类型显示对应选项
         if camera_data == -1:  # RealSense
             if is_stereo_mode:
                 self._realsense_stereo_check.show()
-            self._usb_stereo_check.hide()
-            self._usb_stereo_check.setChecked(False)
+        elif camera_data == -2:  # ZMQ
+            self._zmq_settings_widget.show()
+            if is_stereo_mode:
+                self._zmq_stereo_check.show()
         else:  # USB相机
-            self._realsense_stereo_check.hide()
-            self._realsense_stereo_check.setChecked(False)
             if is_stereo_mode:
                 self._usb_stereo_check.show()
-            else:
-                self._usb_stereo_check.hide()
     
     def _on_usb_stereo_toggled(self, checked: bool):
         """USB拼接双目模式切换"""
@@ -247,6 +335,51 @@ class ControlPanel(QWidget):
     def is_realsense_stereo_mode(self) -> bool:
         """是否使用RealSense双目模式"""
         return self._realsense_stereo_check.isChecked()
+    
+    def _on_zmq_stereo_toggled(self, checked: bool):
+        """ZMQ双目模式切换"""
+        if checked:
+            # 切换到双目模式并隐藏右相机选择
+            self._stereo_radio.setChecked(True)
+            self._right_camera_label.hide()
+            self._right_camera_combo.hide()
+        else:
+            # 恢复显示右相机选择
+            if self._stereo_radio.isChecked():
+                self._right_camera_label.show()
+                self._right_camera_combo.show()
+    
+    def _on_zmq_connect_clicked(self):
+        """ZMQ连接按钮点击"""
+        address = self._zmq_address_edit.text().strip()
+        port_text = self._zmq_port_edit.text().strip()
+        
+        if not address:
+            QMessageBox.warning(self, "错误", "请输入服务器地址")
+            return
+        
+        try:
+            port = int(port_text)
+        except ValueError:
+            QMessageBox.warning(self, "错误", "端口号无效")
+            return
+        
+        is_stereo = self._zmq_stereo_check.isChecked()
+        self.zmq_stereo_toggled.emit(is_stereo, address, port)
+    
+    def is_zmq_stereo_mode(self) -> bool:
+        """是否使用ZMQ双目模式"""
+        return self._zmq_stereo_check.isChecked()
+    
+    def get_zmq_config(self) -> tuple:
+        """获取ZMQ配置 (address, port)"""
+        address = self._zmq_address_edit.text().strip()
+        port = int(self._zmq_port_edit.text().strip() or "5555")
+        return address, port
+    
+    def is_zmq_camera(self) -> bool:
+        """当前是否选择了ZMQ相机"""
+        return self._left_camera_combo.currentData() == -2
     
     def _create_board_group(self) -> QGroupBox:
         """创建标定板配置组"""
@@ -398,6 +531,8 @@ class ControlPanel(QWidget):
             self._usb_stereo_check.setChecked(False)
             self._realsense_stereo_check.hide()
             self._realsense_stereo_check.setChecked(False)
+            self._zmq_stereo_check.hide()
+            self._zmq_stereo_check.setChecked(False)
         else:  # 双目
             mode = CalibrationMode.STEREO
             self._left_camera_label.setText("左相机:")
@@ -407,9 +542,15 @@ class ControlPanel(QWidget):
             if camera_data == -1:  # RealSense
                 self._realsense_stereo_check.show()
                 self._usb_stereo_check.hide()
+                self._zmq_stereo_check.hide()
+            elif camera_data == -2:  # ZMQ
+                self._zmq_stereo_check.show()
+                self._usb_stereo_check.hide()
+                self._realsense_stereo_check.hide()
             else:  # USB相机
                 self._usb_stereo_check.show()
                 self._realsense_stereo_check.hide()
+                self._zmq_stereo_check.hide()
         
         self.mode_changed.emit(mode)
     
